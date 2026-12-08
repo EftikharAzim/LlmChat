@@ -4,6 +4,11 @@ obj/
 **/bin/
 **/obj/
 
+# RAG vector store (SQLite)
+*.db
+*.db-shm
+*.db-wal
+
 # .NET / Visual Studio
 [Bb]uild/
 [Ll]og/

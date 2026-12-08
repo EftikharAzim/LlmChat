@@ -1,156 +1,100 @@
-﻿using LlmChat.Abstractions;
-using LlmChat.Agent;
-using LlmChat.Agent.Planning;
-using LlmChat.Memory;
-using LlmChat.Tools;
-using LlmChat.Tools.Google;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
+using LlmChat.Core;
+using LlmChat.Providers.Gemini;
+using LlmChat.Rag;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
-var builder = Host.CreateApplicationBuilder(args);
+// Usage:
+//   dotnet run -- ingest <file-or-directory>
+//   dotnet run -- ask "your question"
+//   dotnet run                       (interactive REPL)
 
-// Ensure developer user-secrets are loaded when present
-builder.Configuration.AddUserSecrets<Program>(optional: true);
+var config = new ConfigurationBuilder()
+    .AddUserSecrets<Program>(optional: true)
+    .AddEnvironmentVariables()
+    .Build();
 
-// Configure logging: keep console clean by default
-builder.Logging.ClearProviders();
-builder.Logging.AddSimpleConsole(o =>
+var apiKey = config["Providers:Gemini:ApiKey"]
+             ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY");
+
+if (string.IsNullOrWhiteSpace(apiKey))
 {
-    o.SingleLine = true;
-    o.TimestampFormat = "HH:mm:ss ";
-});
-// Default to Warning; override via Logging config or env vars if needed
-builder.Logging.SetMinimumLevel(LogLevel.Warning);
-
-// Configure LLM Client
-builder.Services.AddSingleton<IChatClient>(sp =>
-{
-    var config = sp.GetRequiredService<IConfiguration>();
-    var provider = config["LlmProvider"]?.ToLowerInvariant() ?? "gemini";
-    var model = config[$"Providers:{provider}:Model"];
-    switch (provider)
-    {
-        case "gemini":
-            var geminiKey = config["Providers:Gemini:ApiKey"]
-                          ?? config["GEMINI_API_KEY"]
-                          ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY");
-            var system = config["Providers:Gemini:SystemPrompt"]; // align with WPF for consistent behavior
-            if (string.IsNullOrWhiteSpace(geminiKey))
-                throw new InvalidOperationException("Gemini API key not set. Configure via user secrets: dotnet user-secrets set \"Providers:Gemini:ApiKey\" \"your-key\"");
-            return new LlmChat.Providers.Gemini.GeminiChatClient(new HttpClient(), geminiKey, model, system);
-        default:
-            throw new InvalidOperationException($"Unknown LlmProvider '{provider}'. Supported: 'gemini'.");
-    }
-});
-
-// Configure Agent services
-builder.Services.AddSingleton<IMemoryStore, InMemoryStore>();
-
-// Configure Google Calendar Tool
-builder.Services.AddSingleton<IGoogleCalendarService>(sp =>
-{
-    var config = sp.GetRequiredService<IConfiguration>();
-    var logger = sp.GetService<ILogger<GoogleCalendarService>>();
-    return new GoogleCalendarService(config, logger);
-});
-
-builder.Services.AddSingleton<ITool>(sp =>
-{
-    var calendarService = sp.GetRequiredService<IGoogleCalendarService>();
-    var logger = sp.GetService<ILogger<GoogleCalendarSearchTool>>();
-    return new GoogleCalendarSearchTool(calendarService, logger);
-});
-
-builder.Services.AddSingleton<IToolRegistry, ToolRegistry>();
-builder.Services.AddSingleton<IIntentRouter, LlmIntentRouter>();
-builder.Services.AddSingleton<IAgent>(sp =>
-{
-    var llm = sp.GetRequiredService<IChatClient>();
-    var router = sp.GetRequiredService<IIntentRouter>();
-    var memory = sp.GetRequiredService<IMemoryStore>();
-    var tools = sp.GetRequiredService<IToolRegistry>();
-    var logger = sp.GetService<ILogger<AgentRuntime>>();
-    return new AgentRuntime(llm, router, memory, tools, logger);
-});
-
-var host = builder.Build();
-
-var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("LlmChat.Console");
-var config = host.Services.GetRequiredService<IConfiguration>();
-var providerName = config["LlmProvider"] ?? "gemini";
-var agent = host.Services.GetRequiredService<IAgent>();
-
-Console.WriteLine($"🤖 LLM Chat Console with Google Calendar ({providerName})");
-Console.WriteLine("===============================================");
-Console.WriteLine("Features:");
-Console.WriteLine("  • Natural language chat");
-Console.WriteLine("  • Google Calendar integration");
-Console.WriteLine("  • Ask about your calendar events");
-Console.WriteLine();
-Console.WriteLine("Examples:");
-Console.WriteLine("  'What's on my calendar today?'");
-Console.WriteLine("  'Do I have any meetings this week?'");
-Console.WriteLine("  'Show me my upcoming events'");
-Console.WriteLine();
-Console.WriteLine("Type '/exit' to quit");
-Console.WriteLine();
-
-var sessionId = Guid.NewGuid().ToString();
-
-try
-{
-    // Test Google Calendar connection
-    var calendarService = host.Services.GetService<IGoogleCalendarService>();
-    if (calendarService != null)
-    {
-        Console.ForegroundColor = ConsoleColor.Green;
-        Console.WriteLine("✅ Google Calendar connected successfully!");
-        Console.ResetColor();
-    }
-}
-catch (Exception ex)
-{
-    Console.ForegroundColor = ConsoleColor.Yellow;
-    Console.WriteLine($"⚠️  Google Calendar not configured: {ex.Message}");
-    Console.WriteLine("   Calendar features will not be available.");
-    Console.ResetColor();
+    Console.Error.WriteLine("Gemini API key not set. Configure it with:");
+    Console.Error.WriteLine("  dotnet user-secrets set \"Providers:Gemini:ApiKey\" \"<key>\"");
+    Console.Error.WriteLine("  or set the GEMINI_API_KEY environment variable.");
+    return 1;
 }
 
-Console.WriteLine();
-
-while (true)
+var services = new ServiceCollection();
+services.AddGemini(new GeminiOptions
 {
-    Console.ForegroundColor = ConsoleColor.Cyan;
-    Console.Write("You > ");
-    Console.ResetColor();
+    ApiKey = apiKey,
+    ChatModel = config["Providers:Gemini:ChatModel"] ?? "gemini-2.0-flash",
+    EmbeddingModel = config["Providers:Gemini:EmbeddingModel"] ?? "text-embedding-004",
+});
+services.AddRag(new RagOptions { DbPath = config["Rag:DbPath"] ?? "llmchat.db" });
 
-    var input = Console.ReadLine();
-    if (string.IsNullOrWhiteSpace(input)) continue;
-    
-    if (input.Trim().Equals("/exit", StringComparison.OrdinalIgnoreCase)) break;
+var provider = services.BuildServiceProvider();
+var ingestor = provider.GetRequiredService<IDocumentIngestor>();
+var rag = provider.GetRequiredService<IRagService>();
 
-    try
+var command = args.Length > 0 ? args[0].ToLowerInvariant() : "repl";
+
+switch (command)
+{
+    case "ingest":
+        if (args.Length < 2) { Console.Error.WriteLine("Usage: ingest <file-or-directory>"); return 1; }
+        await IngestAsync(args[1]);
+        return 0;
+
+    case "ask":
+        if (args.Length < 2) { Console.Error.WriteLine("Usage: ask \"<question>\""); return 1; }
+        await AskAsync(string.Join(' ', args[1..]));
+        return 0;
+
+    default:
+        await ReplAsync();
+        return 0;
+}
+
+async Task IngestAsync(string path)
+{
+    int count;
+    if (Directory.Exists(path))
+        count = await ingestor.IngestDirectoryAsync(path);
+    else
+        count = await ingestor.IngestFileAsync(path);
+    Console.WriteLine($"Ingested {count} chunks from {path}.");
+}
+
+async Task AskAsync(string question)
+{
+    var answer = await rag.AskAsync(question);
+    Console.WriteLine();
+    Console.WriteLine(answer.Text);
+    if (answer.Citations.Count > 0)
     {
-        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine("\nSources:");
+        foreach (var c in answer.Citations)
+            Console.WriteLine($"  [{c.Index}] {c.Source} (chunk {c.Ordinal})");
+    }
+}
+
+async Task ReplAsync()
+{
+    Console.WriteLine("LlmChat RAG — ask questions about your ingested documents. Type /exit to quit.");
+    while (true)
+    {
+        Console.Write("\nYou > ");
+        var input = Console.ReadLine();
+        if (string.IsNullOrWhiteSpace(input)) continue;
+        if (input.Trim().Equals("/exit", StringComparison.OrdinalIgnoreCase)) break;
+
         Console.Write("Bot > ");
-        Console.ResetColor();
-
-        // Use agent with tools
-        var agentRequest = new AgentTurnRequest(sessionId, input);
-        await foreach (var chunk in agent.StreamAsync(agentRequest))
-        {
-            Console.Write(chunk);
-        }
-        Console.WriteLine("\n");
-    }
-    catch (Exception ex)
-    {
-        logger.LogError(ex, "Error during chat");
-        Console.ForegroundColor = ConsoleColor.Red;
-        Console.WriteLine($"Error: {ex.Message}");
-        Console.ResetColor();
+        await foreach (var token in rag.AskStreamingAsync(input))
+            Console.Write(token);
         Console.WriteLine();
     }
 }
+
+public partial class Program { }
